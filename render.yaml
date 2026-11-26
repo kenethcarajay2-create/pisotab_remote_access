@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: pisotab-remote
+    runtime: node
+    plan: starter
+    buildCommand: npm install --omit=dev --no-audit --no-fund
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_VERSION
+        value: '22'
+      - key: MONGODB_URI
+        sync: false
+      - key: MONGODB_DB
+        value: piso_tabs_remote_access
+      - key: APP_ORIGIN
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: SESSION_SECRET
+        generateValue: true
