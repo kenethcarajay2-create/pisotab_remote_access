@@ -20,3 +20,10 @@ Independent phone-friendly operator portal for granting playtime to already lice
 
 ## Tests
 `npm test` runs four local policy tests without database dependencies. Live MongoDB pairing, command races, response-loss recovery, Android compilation, and real tablet operation require integration testing. Do not deploy to paying customers before these checks.
+
+## Remote management preview
+See [REMOTE_MANAGEMENT_1_5.md](REMOTE_MANAGEMENT_1_5.md) for the coordinated Android/server update, email and alarm controls.
+
+## 1.5.1 screen viewing preview
+
+See [SCREEN_VIEW_1_5_1.md](SCREEN_VIEW_1_5_1.md) for the new local-consent app-window viewer, limitations, setup and acceptance tests.

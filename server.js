@@ -5,15 +5,23 @@ import {MongoClient} from 'mongodb';
 import {randomUUID,randomBytes} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import {sha,same,uuid,validSeconds,validToken,validPairCode,COMMAND_TTL_MS,PAIR_TTL_MS,signSession,verifySession,commandState} from './policy.js';
+import {ScreenViews,MAX_FRAME_BYTES,safeScreen} from './screen-view.js';
+import {telemetry,canSilence,alarmEmail,ALARM_TTL_MS,ALARM_RESULTS} from './management.js';
 const {MONGODB_URI,MONGODB_DB='piso_tabs_remote_access',APP_ORIGIN,ADMIN_PASSWORD,SESSION_SECRET}=process.env;
 if(!MONGODB_URI || !APP_ORIGIN || new URL(APP_ORIGIN).origin !== APP_ORIGIN || !APP_ORIGIN.startsWith('https://') || !ADMIN_PASSWORD || ADMIN_PASSWORD.length<20 || !SESSION_SECRET || SESSION_SECRET.length<32) throw Error('Configure MongoDB, exact HTTPS APP_ORIGIN, ADMIN_PASSWORD (20+ chars), SESSION_SECRET (32+ chars)');
 const client = new MongoClient(MONGODB_URI,{serverSelectionTimeoutMS:10000,retryWrites:true});
 await client.connect();
 const db=client.db(MONGODB_DB), devices=db.collection('remote_devices'), commands=db.collection('remote_commands');
+const alarmCommands=db.collection('remote_alarm_commands'), alerts=db.collection('remote_security_events');
+const emailConfig=process.env.RESEND_API_KEY && process.env.ALERT_FROM && process.env.ALERT_TO ? {from:process.env.ALERT_FROM,to:process.env.ALERT_TO,origin:APP_ORIGIN} : null;
+await alarmCommands.createIndex({deviceId:1,state:1,expiresAt:1});
+await alerts.createIndex({emailState:1,nextAttempt:1});
 await devices.createIndex({pairHash:1},{unique:true});
 await devices.createIndex({tokenHash:1},{unique:true,sparse:true});
 await commands.createIndex({deviceId:1,state:1,createdAt:1});
 const app=express();
+const screenViews=new ScreenViews();
+const screenCleanup=setInterval(()=>screenViews.clean(),1000); screenCleanup.unref();
 app.disable('x-powered-by'); app.set('trust proxy',1);
 app.use(helmet()); app.use(express.json({limit:'8kb'}));
 const err=(res,status,code)=>res.status(status).json({error:code});
@@ -27,12 +35,14 @@ const cookieName='__Host-piso_remote';
 function cookie(req){return (req.headers.cookie||'').split(';').map(s=>s.trim()).find(s=>s.startsWith(cookieName+'='))?.slice(cookieName.length+1);}
 function admin(req,res,next){if(!verifySession(cookie(req),SESSION_SECRET))return err(res,401,'LOGIN_REQUIRED');next();}
 app.post('/api/login',loginLimit,origin,(req,res)=>{const password=req.body?.password;if(typeof password!=='string'||password.length>1024||!same(password,ADMIN_PASSWORD))return err(res,401,'INVALID_LOGIN');res.cookie(cookieName,signSession(SESSION_SECRET),{httpOnly:true,secure:true,sameSite:'strict',path:'/',maxAge:8*60*60*1000});res.json({ok:true});});
-app.post('/api/logout',origin,(req,res)=>{res.clearCookie(cookieName,{httpOnly:true,secure:true,sameSite:'strict',path:'/'});res.json({ok:true});});
+app.post('/api/logout',origin,(req,res)=>{if(cookie(req))screenViews.stopOwner(sha(cookie(req)));res.clearCookie(cookieName,{httpOnly:true,secure:true,sameSite:'strict',path:'/'});res.json({ok:true});});
 app.use('/api/admin',adminLimit,admin);
 app.get('/api/admin/overview',wrap(async(req,res)=>{
-  const ds=await devices.find({}, {projection:{label:1,createdAt:1,pairedAt:1,pairExpiresAt:1,lastSeenAt:1,disabled:1,licensed:1,remainingSeconds:1}}).sort({createdAt:-1}).limit(200).toArray();
+  const ds=await devices.find({}, {projection:{label:1,createdAt:1,pairedAt:1,pairExpiresAt:1,lastSeenAt:1,disabled:1,licensed:1,remainingSeconds:1,telemetry:1,telemetryAt:1}}).sort({createdAt:-1}).limit(200).toArray();
   const cs=await commands.find({},{projection:{deviceId:1,seconds:1,createdAt:1,expiresAt:1,state:1,deliveredAt:1,ackedAt:1,reason:1}}).sort({createdAt:-1}).limit(100).toArray();
-  res.json({devices:ds.map(d=>({...d,online:!!d.lastSeenAt && Date.now()-d.lastSeenAt.getTime()<35000})),commands:cs.map(c=>({...c,status:commandState(c)}))});
+  const ac=await alarmCommands.find({}, {projection:{deviceId:1,type:1,createdAt:1,expiresAt:1,state:1,deliveredAt:1,ackedAt:1,reason:1}}).sort({createdAt:-1}).limit(100).toArray();
+  const incidents=await alerts.find({}, {projection:{deviceId:1,label:1,causes:1,createdAt:1,emailState:1}}).sort({createdAt:-1}).limit(100).toArray();
+  res.json({emailConfigured:!!emailConfig,incidents,alarmCommands:ac.map(c=>({...c,status:commandState(c)})),devices:ds.map(d=>({...d,online:!!d.lastSeenAt && Date.now()-d.lastSeenAt.getTime()<35000})),commands:cs.map(c=>({...c,status:commandState(c)}))});
 }));
 app.post('/api/admin/pairings',origin,wrap(async(req,res)=>{
   const label=req.body?.label;if(typeof label!=='string'||label.trim().length<1||label.trim().length>60)return err(res,400,'INVALID_LABEL');
@@ -51,6 +61,39 @@ app.post('/api/admin/devices/:id/grants',origin,wrap(async(req,res)=>{
   try{await commands.insertOne(doc,{writeConcern:{w:'majority'}});}catch(e){if(e.code!==11000)throw e;const old=await commands.findOne({_id:requestId});if(!old||old.deviceId!==deviceId||old.seconds!==seconds)return err(res,409,'REQUEST_ID_CONFLICT');return res.json({id:requestId,status:commandState(old)});}
   res.status(201).json({id:requestId,status:'queued'});
 }));
+// Fresh operator password required for every new silence request. No password is stored in the command.
+app.post('/api/admin/devices/:id/silence-theft',origin,loginLimit,wrap(async(req,res)=>{
+ const deviceId=req.params.id,{requestId,incidentId,password}=req.body||{};
+ if(!uuid(deviceId)||!uuid(requestId)||!uuid(incidentId))return err(res,400,'INVALID_ALARM_COMMAND');
+ if(typeof password!=='string'||password.length>1024||!same(password,ADMIN_PASSWORD))return err(res,401,'INVALID_LOGIN');
+ const prior=await alarmCommands.findOne({_id:requestId});
+ if(prior){if(prior.deviceId!==deviceId||prior.incidentId!==incidentId)return err(res,409,'REQUEST_ID_CONFLICT');return res.json({id:requestId,status:commandState(prior)});}
+ const d=await devices.findOne({_id:deviceId});if(!canSilence(d,incidentId))return err(res,409,'ALARM_NOT_AVAILABLE');
+ const now=new Date(),doc={_id:requestId,deviceId,incidentId,type:'silence_theft',state:'pending',createdAt:now,expiresAt:new Date(now.getTime()+ALARM_TTL_MS)};
+ try{await alarmCommands.insertOne(doc,{writeConcern:{w:'majority'}});}catch(e){if(e.code!==11000)throw e;const old=await alarmCommands.findOne({_id:requestId});if(!old||old.deviceId!==deviceId||old.incidentId!==incidentId)return err(res,409,'REQUEST_ID_CONFLICT');return res.json({id:requestId,status:commandState(old)});}
+ res.status(201).json({id:requestId,status:'queued'});
+}));
+// Screen sessions are scoped to the exact signed browser session and paired tablet.
+const screenEligible=d=>d?.disabled===false&&!!d.pairedAt&&d.licensed===true&&d.telemetryAt instanceof Date&&Date.now()-d.telemetryAt.getTime()>=0&&Date.now()-d.telemetryAt.getTime()<35000&&d.telemetry?.screen?.enabled===true&&safeScreen(d.telemetry.screen.state);
+app.post('/api/admin/devices/:id/screen/start',origin,loginLimit,wrap(async(req,res)=>{
+ const {password,mode}=req.body||{};if(typeof password!=='string'||password.length>1024||!same(password,ADMIN_PASSWORD))return err(res,401,'INVALID_LOGIN');
+ if(!uuid(req.params.id)||!['light','low','balanced'].includes(mode))return err(res,400,'INVALID_SCREEN_REQUEST');
+ const d=await devices.findOne({_id:req.params.id});if(!screenEligible(d))return err(res,409,'SCREEN_NOT_AVAILABLE');
+ const s=screenViews.start(d._id,sha(cookie(req)),mode);if(!s)return err(res,409,'SCREEN_BUSY');res.status(201).json(screenViews.public(s));
+}));
+app.post('/api/admin/screen/:id/status',origin,wrap(async(req,res)=>{
+ const s=screenViews.viewer(req.params.id,sha(cookie(req)));if(!s)return err(res,404,'SCREEN_ENDED');
+ const d=await devices.findOne({_id:s.device},{projection:{disabled:1,pairedAt:1,licensed:1,telemetryAt:1,telemetry:1}});
+ if(!screenEligible(d)){screenViews.stop(s.id);return err(res,409,'SCREEN_NOT_AVAILABLE');}
+ const renewed=screenViews.viewer(s.id,sha(cookie(req)),true);if(!renewed)return err(res,404,'SCREEN_ENDED');res.json(screenViews.public(renewed));
+}));
+app.get('/api/admin/screen/:id/frame', (req,res)=>{
+ const s=screenViews.viewer(req.params.id,sha(cookie(req)));if(!s?.approved||!s.frame||String(s.frame.seq)!==req.query.seq)return err(res,404,'NO_CURRENT_FRAME');
+ res.set({'Content-Type':'image/jpeg','Cache-Control':'no-store, private','X-Content-Type-Options':'nosniff'});res.set('Content-Length',String(s.frame.bytes.length));res.end(s.frame.bytes);
+});
+app.post('/api/admin/screen/:id/stop',origin,(req,res)=>{
+ const s=screenViews.viewer(req.params.id,sha(cookie(req)));if(s)screenViews.stop(s.id);res.json({ok:true});
+});
 app.use('/api/device',deviceLimit);
 app.post('/api/device/pair',wrap(async(req,res)=>{
   const {code,token}=req.body||{};if(!validPairCode(code)||!validToken(token))return err(res,400,'INVALID_PAIRING');
@@ -64,11 +107,32 @@ app.post('/api/device/pair',wrap(async(req,res)=>{
 const deviceAuth=wrap(async(req,res,next)=>{const t=req.get('authorization')?.match(/^Bearer ([a-f0-9]{64})$/)?.[1];if(!t)return err(res,401,'DEVICE_AUTH_REQUIRED');const d=await devices.findOne({tokenHash:sha(t),disabled:false,pairedAt:{$exists:true}});if(!d)return err(res,403,'DEVICE_AUTH_DENIED');req.device=d;next();});
 app.post('/api/device/poll',deviceAuth,wrap(async(req,res)=>{
   const {licensed,remainingSeconds}=req.body||{};if(typeof licensed!=='boolean'||!Number.isInteger(remainingSeconds)||remainingSeconds<0||remainingSeconds>604800)return err(res,400,'INVALID_STATUS');
-  const now=new Date();await devices.updateOne({_id:req.device._id},{$set:{lastSeenAt:now,licensed,remainingSeconds}});
+  const now=new Date(), t=telemetry(req.body?.telemetry);
+  await devices.updateOne({_id:req.device._id},{$set:{lastSeenAt:now,licensed,remainingSeconds,...(t?{telemetry:t,telemetryAt:now}:{})}});
+  if(t){
+    const incident=alarmEmail(req.device,t,now,emailConfig);
+    if(incident)try{await alerts.updateOne({_id:incident._id},{$setOnInsert:incident},{upsert:true,writeConcern:{w:'majority'}});}catch(e){if(e.code!==11000)console.error('Alarm event persistence failed:',e.name);}
+  }
+  // Legacy clients do not send an incident ID and never receive an alarm command.
+  if(!licensed||t?.screen?.enabled!==true||!safeScreen(t.screen.state))screenViews.stopDevice(req.device._id);
+  const screenOffer=screenViews.forDevice(req.device._id);
+  const a=t?.alarms; let control=null;
+  if(a?.remoteSilenceAllowed&&a.theftActive&&a.incidentId){
+    control=await alarmCommands.findOneAndUpdate({deviceId:req.device._id,incidentId:a.incidentId,state:'pending',expiresAt:{$gt:now}},[{$set:{deliveredAt:{$ifNull:['$deliveredAt',now]}}}],{sort:{createdAt:1,_id:1},returnDocument:'after',writeConcern:{w:'majority'}});
+  }
   // An expired command is never delivered for first-time application. Previously delivered commands are reoffered only for reconciliation.
   const cmd=await commands.findOneAndUpdate({deviceId:req.device._id,state:'pending',$or:[{expiresAt:{$gt:now}},{deliveredAt:{$exists:true}}]},[{$set:{deliveredAt:{$ifNull:['$deliveredAt',now]}}}],{sort:{createdAt:1,_id:1},returnDocument:'after',writeConcern:{w:'majority'}});
-  res.json({serverTimeMs:Date.now(),command:cmd?{id:cmd._id,seconds:cmd.seconds,expiresAtMs:cmd.expiresAt.getTime()}:null});
+  res.json({remoteManagementTelemetryVersion:1,screenViewerVersion:1,screenOffer:screenOffer?screenViews.offer(screenOffer):null,alarmCommand:control?{id:control._id,type:control.type,incidentId:control.incidentId,expiresAtMs:control.expiresAt.getTime()}:null,serverTimeMs:Date.now(),command:cmd?{id:cmd._id,seconds:cmd.seconds,expiresAtMs:cmd.expiresAt.getTime()}:null});
 }));
+app.post('/api/device/screen/:id/approve',deviceAuth,(req,res)=>{
+ if(!screenEligible(req.device)||!screenViews.approve(req.params.id,req.device._id))return err(res,409,'SCREEN_NOT_AVAILABLE');res.json({ok:true});
+});
+app.post('/api/device/screen/:id/frame',deviceAuth,express.raw({type:'image/jpeg',limit:MAX_FRAME_BYTES,inflate:false}),(req,res)=>{
+ if(!screenEligible(req.device)||!screenViews.frame(req.params.id,req.device._id,req.body))return err(res,409,'SCREEN_FRAME_REJECTED');res.json({ok:true});
+});
+app.post('/api/device/screen/:id/stop',deviceAuth,(req,res)=>{
+ const s=screenViews.device(req.params.id,req.device._id);if(s)screenViews.stop(s.id);res.json({ok:true});
+});
 app.post('/api/device/ack',deviceAuth,wrap(async(req,res)=>{
   const {id,result}=req.body||{};if(!uuid(id)||!['applied','expired','unlicensed','balance_limit'].includes(result))return err(res,400,'INVALID_ACK');
   const filter={_id:id,deviceId:req.device._id,deliveredAt:{$exists:true}};
@@ -76,8 +140,30 @@ app.post('/api/device/ack',deviceAuth,wrap(async(req,res)=>{
   if(!update.matchedCount){const previous=await commands.findOne(filter);if(!previous||previous.reason!==result)return err(res,409,'ACK_CONFLICT');}
   res.json({ok:true});
 }));
+app.post('/api/device/alarm-ack',deviceAuth,wrap(async(req,res)=>{
+ const {id,result}=req.body||{};if(!uuid(id)||!ALARM_RESULTS.includes(result))return err(res,400,'INVALID_ACK');
+ const filter={_id:id,deviceId:req.device._id,deliveredAt:{$exists:true}};
+ const update=await alarmCommands.updateOne({...filter,state:'pending'},{$set:{state:result==='applied'?'applied':'rejected',reason:result,ackedAt:new Date()}},{writeConcern:{w:'majority'}});
+ if(!update.matchedCount){const old=await alarmCommands.findOne(filter);if(!old||old.reason!==result)return err(res,409,'ACK_CONFLICT');}
+ res.json({ok:true});
+}));
 app.use('/api',(req,res)=>err(res,404,'NOT_FOUND'));
 app.use(express.static(fileURLToPath(new URL('./public/',import.meta.url)),{index:'index.html'}));
 app.use((e,req,res,next)=>{console.error('Request failed:',e.name,e.code||'');if(res.headersSent)return next(e);err(res,e.status===400?400:e.status===413?413:503,'REQUEST_FAILED');});
 const port=Number(process.env.PORT||3000);const server=app.listen(port,'0.0.0.0',()=>console.log('Remote portal listening'));
-process.on('SIGTERM',()=>server.close(()=>client.close().finally(()=>process.exit(0))));
+// Email outbox: bounded retries within provider's 24-hour idempotency window.
+let mailing=false;
+async function drainAlerts(){
+ if(!emailConfig||mailing)return; mailing=true;
+ try{
+  const now=new Date();
+  await alerts.updateMany({emailState:'pending',createdAt:{$lte:new Date(now.getTime()-20*3600000)}},{$set:{emailState:'expired'}});
+  const row=await alerts.findOneAndUpdate({emailState:'pending',nextAttempt:{$lte:now},createdAt:{$gt:new Date(now.getTime()-20*3600000)}},{$set:{nextAttempt:new Date(now.getTime()+120000)},$inc:{attempts:1}},{sort:{createdAt:1},returnDocument:'after',writeConcern:{w:'majority'}});
+  if(!row)return;
+  let ok=false, permanent=false;
+  try{const r=await fetch('https://api.resend.com/emails',{method:'POST',headers:{Authorization:`Bearer ${process.env.RESEND_API_KEY}`,'Content-Type':'application/json','Idempotency-Key':`theft/${row._id}`},body:JSON.stringify(row.message),signal:AbortSignal.timeout(10000),redirect:'error'});ok=r.ok;permanent=r.status>=400&&r.status<500&&![408,409,429].includes(r.status);await r.body?.cancel();}catch{}
+  await alerts.updateOne({_id:row._id,attempts:row.attempts,emailState:'pending'},{$set:{emailState:ok?'provider_accepted':permanent||row.attempts>=8?'failed':'pending',nextAttempt:new Date(Date.now()+Math.min(3600000,30000*2**row.attempts)),...(ok?{acceptedAt:new Date()}:{})}},{writeConcern:{w:'majority'}});
+ }catch(e){console.error('Alert worker:',e.name);}finally{mailing=false;}
+}
+const mailTimer=setInterval(drainAlerts,5000);mailTimer.unref();
+process.on('SIGTERM',()=>{clearInterval(mailTimer);clearInterval(screenCleanup);screenViews.sessions.clear();server.close(()=>client.close().finally(()=>process.exit(0)));});

@@ -1,0 +1,26 @@
+import {screenStatus} from './screen-view.js';
+import {uuid} from './policy.js';
+const bool=v=>typeof v==='boolean'?v:null;
+const num=(v,max)=>Number.isSafeInteger(v)&&v>=0&&v<=max?v:null;
+const str=(v,max)=>typeof v==='string'&&v.length<=max?v:null;
+export const ALARM_TTL_MS=60_000;
+export const ALARM_RESULTS=['applied','expired','disabled','incident_changed','already_silenced','storage_error'];
+// Explicit allowlist, never persist arbitrary client data or credentials.
+export function telemetry(raw){
+ if(!raw||raw.schema!==1)return null;
+ const a=raw.alarms||{},c=raw.controller||{},cash=raw.cash||{};
+ const result={schema:1,screen:screenStatus(raw.screen),uptimeMs:num(raw.uptimeMs,Number.MAX_SAFE_INTEGER),appVersion:str(raw.appVersion,80),batteryPercent:num(raw.batteryPercent,100),externalPower:bool(raw.externalPower),availableStorageBytes:num(raw.availableStorageBytes,Number.MAX_SAFE_INTEGER),lockTaskState:num(raw.lockTaskState,2),scheduleClosed:bool(raw.scheduleClosed),controller:{transport:['bluetooth','wifi','none'].includes(c.transport)?c.transport:null,settingsConfirmed:bool(c.settingsConfirmed)},alarms:{theftActive:bool(a.theftActive),bluetoothLatched:bool(a.bluetoothLatched),wifiLatched:bool(a.wifiLatched),geofenceLatched:bool(a.geofenceLatched),chargerActive:bool(a.chargerActive),chargerEnabled:bool(a.chargerEnabled),chargerState:str(a.chargerState,40),incidentId:a.theftActive===true&&uuid(a.incidentId)?a.incidentId:null,remoteSilenceAllowed:a.remoteSilenceAllowed===true,silencedRemainingMs:num(a.silencedRemainingMs,300000)},cash:{complete:cash.complete===true,sampleAgeMs:num(cash.sampleAgeMs,3600000)}};
+ for(const key of ['boxCentavos','todayCentavos','weekCentavos','monthCentavos','allTimeCentavos','collectedCentavos'])result.cash[key]=num(cash[key],Number.MAX_SAFE_INTEGER);
+ if(Object.entries(result.cash).some(([k,v])=>k.endsWith('Centavos')&&v===null))result.cash.complete=false;
+ return result;
+}
+export function canSilence(d,incident,now=Date.now()){
+ const a=d?.telemetry?.alarms;
+ return d?.disabled===false&&!!d.pairedAt&&d.telemetryAt instanceof Date&&now-d.telemetryAt.getTime()>=0&&now-d.telemetryAt.getTime()<35000&&a?.remoteSilenceAllowed===true&&a.theftActive===true&&uuid(incident)&&a.incidentId===incident&&a.silencedRemainingMs===0;
+}
+export function alarmEmail(d,t,now,config){
+ const a=t?.alarms;if(!a?.theftActive||!uuid(a.incidentId))return null;
+ const causes=[a.bluetoothLatched?'Bluetooth controller lost':null,a.wifiLatched?'Wi-Fi controller lost':null,a.geofenceLatched?'Geofence violation':null].filter(Boolean).join(', ')||'Theft alarm';
+ const label=String(d.label).replace(/[\r\n]/g,' ');
+ return {_id:`${d._id}:${a.incidentId}`,deviceId:d._id,label,incidentId:a.incidentId,causes,createdAt:now,emailState:config?'pending':'not_configured',nextAttempt:now,attempts:0,...(config?{message:{from:config.from,to:[config.to],subject:`Piso Tabs theft alert — ${label}`,text:`Theft alarm reported by ${label}.\nReason: ${causes}\nReported: ${now.toISOString()}\nBattery: ${t.batteryPercent??'unknown'}%\nOpen the remote portal: ${config.origin}\nThe security lock remains active until locally resolved.`}}:{})};
+}
