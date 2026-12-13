@@ -2,7 +2,8 @@ import {randomUUID} from 'node:crypto';
 export const MAX_FRAME_BYTES=96*1024;
 export const SCREEN_STATES=['idle','launcher','cinema','maintenance','restricted','background','unknown'];
 export const safeScreen = state => state==='idle'||state==='launcher';
-export const screenStatus = raw => ({enabled:raw?.enabled===true,state:SCREEN_STATES.includes(raw?.state)?raw.state:'unknown'});
+export const screenStatus = raw => ({enabled:raw?.enabled===true,state:SCREEN_STATES.includes(raw?.state)?raw.state:'unknown',controlEnabled:raw?.controlEnabled===true});
+export function validControl(action,value){return (['home','diagnostics','display'].includes(action)&&value===null)||(action==='brightness'&&Number.isInteger(value)&&value>=20&&value<=100);}
 const MODES={light:5000,low:2000,balanced:1000};
 // Bound decoded dimensions too, not just transfer size. Only baseline/progressive JPEG.
 export function validFrame(b){
@@ -24,16 +25,19 @@ export function validFrame(b){
 export class ScreenViews {
  constructor(clock=Date.now){this.clock=clock;this.sessions=new Map();}
  clean(){const now=this.clock();for(const [id,s] of this.sessions){if(now>=s.expires||now>=s.lease||(!s.approved&&now>=s.offerExpires))this.sessions.delete(id);else if(s.frame&&now-s.frame.at>=6500)s.frame=null;}}
- start(device,owner,mode){this.clean();if(!Object.hasOwn(MODES,mode)||this.sessions.size>=4||[...this.sessions.values()].some(s=>s.device===device||s.owner===owner))return null;const now=this.clock();const s={id:randomUUID(),device,owner,interval:MODES[mode],expires:now+300000,lease:now+12000,offerExpires:now+45000,approved:false,frame:null,seq:0,lastFrame:0};this.sessions.set(s.id,s);return s;}
+ start(device,owner,mode,control=false){this.clean();if(!Object.hasOwn(MODES,mode)||this.sessions.size>=4||[...this.sessions.values()].some(s=>s.device===device||s.owner===owner))return null;const now=this.clock();const s={id:randomUUID(),device,owner,interval:MODES[mode],expires:now+300000,lease:now+12000,offerExpires:now+45000,approved:false,frame:null,seq:0,lastFrame:0,control:control===true,command:null};this.sessions.set(s.id,s);return s;}
  get(id){this.clean();return this.sessions.get(id);}
  forDevice(device){this.clean();return [...this.sessions.values()].find(s=>s.device===device);}
  viewer(id,owner,renew=false){const s=this.get(id);if(!s||s.owner!==owner)return null;if(renew)s.lease=Math.min(s.expires,this.clock()+12000);return s;}
  device(id,device){const s=this.get(id);return s?.device===device?s:null;}
  approve(id,device){const s=this.device(id,device);if(!s||s.approved)return false;s.approved=true;return true;}
  frame(id,device,bytes){const s=this.device(id,device),now=this.clock();if(!s?.approved||!validFrame(bytes))return false;if(s.seq&&now-s.lastFrame<s.interval-200)return false;s.lastFrame=now;s.frame={bytes,at:now,seq:++s.seq};return true;}
+ queue(id,owner,action,value){const s=this.viewer(id,owner),now=this.clock();if(!s?.approved||!s.control||!s.frame||now-s.frame.at>6000||!validControl(action,value)||s.command&&(!['applied','rejected','expired'].includes(s.command.state)&&now<s.command.expires))return null; s.command={id:randomUUID(),action,value,expires:now+8000,state:'queued'};return s.command.id;}
+ take(id,device){const s=this.device(id,device),c=s?.command,now=this.clock();if(!s?.control||!s.approved||!c||c.state!=='queued'||now>=c.expires)return null;c.state='delivered';return {id:c.id,action:c.action,value:c.value,remainingMs:c.expires-now};}
+ ack(id,device,commandId,result){const s=this.device(id,device),c=s?.command;if(!s?.control||!c||c.id!==commandId||c.state!=='delivered'||!['applied','rejected'].includes(result))return false;c.state=result;return true;}
  stop(id){this.sessions.delete(id);}
  stopOwner(owner){for(const s of this.sessions.values())if(s.owner===owner)this.stop(s.id);}
  stopDevice(device){for(const s of this.sessions.values())if(s.device===device)this.stop(s.id);}
- public(s){const now=this.clock();return {id:s.id,approved:s.approved,intervalMs:s.interval,remainingMs:Math.max(0,s.expires-now),frameVersion:s.frame?.seq??null,frameAgeMs:s.frame?now-s.frame.at:null};}
- offer(s){return {id:s.id,intervalMs:s.interval,expiresAtMs:s.expires,offerExpiresAtMs:s.offerExpires,approved:s.approved};}
+ public(s){const now=this.clock();return {id:s.id,approved:s.approved,intervalMs:s.interval,remainingMs:Math.max(0,s.expires-now),frameVersion:s.frame?.seq??null,frameAgeMs:s.frame?now-s.frame.at:null,control:s.control,command:s.command?{id:s.command.id,state:now>=s.command.expires&&["queued","delivered"].includes(s.command.state)?"expired":s.command.state}:null};}
+ offer(s){return {id:s.id,intervalMs:s.interval,expiresAtMs:s.expires,offerExpiresAtMs:s.offerExpires,approved:s.approved,control:s.control};}
 }

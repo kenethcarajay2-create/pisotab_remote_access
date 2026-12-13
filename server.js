@@ -104,19 +104,26 @@ app.post('/api/admin/devices/:id/silence-theft',origin,loginLimit,wrap(async(req
 }));
 // Screen sessions are scoped to the exact signed browser session and paired tablet.
 const screenEligible=d=>d?.disabled===false&&!!d.pairedAt&&d.licensed===true&&d.telemetryAt instanceof Date&&Date.now()-d.telemetryAt.getTime()>=0&&Date.now()-d.telemetryAt.getTime()<35000&&d.telemetry?.screen?.enabled===true&&safeScreen(d.telemetry.screen.state);
+const controlEligible=d=>screenEligible(d)&&d.telemetry?.screen?.controlEnabled===true&&d.telemetry.screen.state==='idle'&&d.remainingSeconds===0&&d.telemetry?.alarms?.theftActive===false;
 app.post('/api/admin/devices/:id/screen/start',origin,loginLimit,wrap(async(req,res)=>{
- const {password,mode}=req.body||{};if(typeof password!=='string'||password.length>1024||!same(password,ADMIN_PASSWORD))return err(res,401,'INVALID_LOGIN');
+ const {password,mode,control=false}=req.body||{};if(typeof password!=='string'||password.length>1024||!same(password,ADMIN_PASSWORD))return err(res,401,'INVALID_LOGIN');
  if(!uuid(req.params.id)||!['light','low','balanced'].includes(mode))return err(res,400,'INVALID_SCREEN_REQUEST');
  const d=await devices.findOne({_id:req.params.id});if(!screenEligible(d))return err(res,409,'SCREEN_NOT_AVAILABLE');
- const s=screenViews.start(d._id,sha(cookie(req)),mode);if(!s)return err(res,409,'SCREEN_BUSY');res.status(201).json(screenViews.public(s));
+ if(typeof control!=='boolean'||(control&&!controlEligible(d)))return err(res,409,'CONTROL_NOT_AVAILABLE');
+ const s=screenViews.start(d._id,sha(cookie(req)),mode,control);if(!s)return err(res,409,'SCREEN_BUSY');res.status(201).json(screenViews.public(s));
 }));
 app.post('/api/admin/screen/:id/status',origin,wrap(async(req,res)=>{
  const s=screenViews.viewer(req.params.id,sha(cookie(req)));if(!s)return err(res,404,'SCREEN_ENDED');
- const d=await devices.findOne({_id:s.device},{projection:{disabled:1,pairedAt:1,licensed:1,telemetryAt:1,telemetry:1}});
- if(!screenEligible(d)){screenViews.stop(s.id);return err(res,409,'SCREEN_NOT_AVAILABLE');}
+ const d=await devices.findOne({_id:s.device},{projection:{disabled:1,pairedAt:1,licensed:1,telemetryAt:1,telemetry:1,remainingSeconds:1}});
+ if(!screenEligible(d)||(s.control&&!controlEligible(d))){screenViews.stop(s.id);return err(res,409,'SCREEN_NOT_AVAILABLE');}
  const renewed=screenViews.viewer(s.id,sha(cookie(req)),true);if(!renewed)return err(res,404,'SCREEN_ENDED');res.json(screenViews.public(renewed));
 }));
-app.get('/api/admin/screen/:id/frame', (req,res)=>{
+app.post('/api/admin/screen/:id/control',origin,wrap(async(req,res)=>{
+ const s=screenViews.viewer(req.params.id,sha(cookie(req)));if(!s?.control)return err(res,404,'CONTROL_NOT_AVAILABLE');
+ const d=await devices.findOne({_id:s.device});if(!controlEligible(d)){screenViews.stop(s.id);return err(res,409,'CONTROL_NOT_AVAILABLE');}
+ const id=screenViews.queue(s.id,sha(cookie(req)),req.body?.action,req.body?.value??null);if(!id)return err(res,409,'CONTROL_BUSY_OR_INVALID');res.status(201).json({id,status:'queued'});
+}));
+app.get('/api/admin/screen/:id/frame' , (req,res)=>{
  const s=screenViews.viewer(req.params.id,sha(cookie(req)));if(!s?.approved||!s.frame||String(s.frame.seq)!==req.query.seq)return err(res,404,'NO_CURRENT_FRAME');
  res.set({'Content-Type':'image/jpeg','Cache-Control':'no-store, private','X-Content-Type-Options':'nosniff'});res.set('Content-Length',String(s.frame.bytes.length));res.end(s.frame.bytes);
 });
@@ -145,7 +152,8 @@ app.post('/api/device/poll',deviceAuth,wrap(async(req,res)=>{
   for(const change of transitions(req.device,t,now))try{const event=notification(req.device,change.kind,change.epoch,now,emailConfig,change.detail);await alerts.updateOne({_id:event._id},{$setOnInsert:event},{upsert:true,writeConcern:{w:'majority'}});}catch(e){if(e.code!==11000)console.error('Alert event persistence:',e.name);}
   // Legacy clients do not send an incident ID and never receive an alarm command.
   if(!licensed||t?.screen?.enabled!==true||!safeScreen(t.screen.state))screenViews.stopDevice(req.device._id);
-  const screenOffer=screenViews.forDevice(req.device._id);
+  let screenOffer=screenViews.forDevice(req.device._id);
+  if(screenOffer?.control&&!controlEligible({...req.device,licensed,remainingSeconds,telemetry:t,telemetryAt:now})){screenViews.stop(screenOffer.id);screenOffer=null;}
   const a=t?.alarms; let control=null;
   if(a?.remoteSilenceAllowed&&a.theftActive&&a.incidentId){
     control=await alarmCommands.findOneAndUpdate({deviceId:req.device._id,incidentId:a.incidentId,state:'pending',expiresAt:{$gt:now}},[{$set:{deliveredAt:{$ifNull:['$deliveredAt',now]}}}],{sort:{createdAt:1,_id:1},returnDocument:'after',writeConcern:{w:'majority'}});
@@ -160,12 +168,16 @@ app.post('/api/device/poll',deviceAuth,wrap(async(req,res)=>{
   res.json({telemetryAccepted:!!t,adminCommand:deviceOffer(adminCommand),remoteManagementTelemetryVersion:1,screenViewerVersion:1,screenOffer:screenOffer?screenViews.offer(screenOffer):null,alarmCommand:control?{id:control._id,type:control.type,incidentId:control.incidentId,expiresAtMs:control.expiresAt.getTime()}:null,serverTimeMs:Date.now(),command:cmd?{id:cmd._id,seconds:cmd.seconds,expiresAtMs:cmd.expiresAt.getTime()}:null});
 }));
 app.post('/api/device/screen/:id/approve',deviceAuth,(req,res)=>{
- if(!screenEligible(req.device)||!screenViews.approve(req.params.id,req.device._id))return err(res,409,'SCREEN_NOT_AVAILABLE');res.json({ok:true});
+ if(!screenEligible(req.device)||(screenViews.device(req.params.id,req.device._id)?.control&&!controlEligible(req.device))||!screenViews.approve(req.params.id,req.device._id))return err(res,409,'SCREEN_NOT_AVAILABLE');res.json({ok:true});
 });
 app.post('/api/device/screen/:id/frame',deviceAuth,express.raw({type:'image/jpeg',limit:MAX_FRAME_BYTES,inflate:false}),(req,res)=>{
- if(!screenEligible(req.device)||!screenViews.frame(req.params.id,req.device._id,req.body))return err(res,409,'SCREEN_FRAME_REJECTED');res.json({ok:true});
+ const s=screenViews.device(req.params.id,req.device._id);
+ if(!screenEligible(req.device)||(s?.control&&!controlEligible(req.device))||!screenViews.frame(req.params.id,req.device._id,req.body))return err(res,409,'SCREEN_FRAME_REJECTED');res.json({ok:true,command:screenViews.take(req.params.id,req.device._id)});
 });
-app.post('/api/device/screen/:id/stop',deviceAuth,(req,res)=>{
+app.post('/api/device/screen/:id/control-ack',deviceAuth,(req,res)=>{
+ if(!screenViews.ack(req.params.id,req.device._id,req.body?.id,req.body?.result))return err(res,409,'CONTROL_ACK_REJECTED');res.json({ok:true});
+});
+app.post('/api/device/screen/:id/stop' ,deviceAuth,(req,res)=>{
  const s=screenViews.device(req.params.id,req.device._id);if(s)screenViews.stop(s.id);res.json({ok:true});
 });
 app.post('/api/device/ack',deviceAuth,wrap(async(req,res)=>{

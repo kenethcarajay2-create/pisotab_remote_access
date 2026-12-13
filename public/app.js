@@ -17,11 +17,11 @@ const screenStateLabel={idle:'Waiting for coin',launcher:'Customer launcher',cin
 function clearFrame(){clearTimeout(frameExpiryTimer);frameExpiryTimer=null;const image=$('screenFrame');image.hidden=true;image.removeAttribute('src');shownFrame=null;}
 function closeScreen(message=''){
  const old=screenSession;screenGeneration++;screenSession=null;screenDevice=null;screenStarting=false;
- clearTimeout(screenTimer);screenTimer=null;clearFrame();$('screenPassword').value='';$('screenStart').disabled=false;$('screenStartForm').hidden=false;$('screenViewer').hidden=true;$('screenStatus').textContent='';
+ clearTimeout(screenTimer);screenTimer=null;clearFrame();$('screenPassword').value='';$('screenStart').disabled=false;$('screenStartForm').hidden=false;$('screenViewer').hidden=true;$('screenStatus').textContent='';$('screenControls').hidden=true;$('supportResult').textContent='';$('screenControlRequest').checked=false;
  if(old)fetch(`/api/admin/screen/${old}/stop`,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:'{}',keepalive:true,cache:'no-store'}).catch(()=>{});
  if(message)msg(message);
 }
-function openScreen(d){closeScreen();screenDevice=d; $('screenDevice').textContent=d.label;$('screenViewer').hidden=false;$('screenStatus').textContent='Waiting for your request. Someone at the tablet must approve.';$('screenViewer').scrollIntoView({block:'start'});}
+function openScreen(d){closeScreen();screenDevice=d; $('screenControlRequest').disabled=!(d.telemetry?.screen?.controlEnabled===true&&d.telemetry.screen.state==='idle'&&d.remainingSeconds===0); $('screenDevice').textContent=d.label;$('screenViewer').hidden=false;$('screenStatus').textContent='Waiting for your request. Someone at the tablet must approve.';$('screenViewer').scrollIntoView({block:'start'});}
 async function screenApi(path,body){
  const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),4500);
  try{const r=await fetch(path,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),cache:'no-store',signal:controller.signal});const result=await r.json();if(!r.ok){const e=new Error(result.error||'Request failed');e.status=r.status;throw e;}return result;}finally{clearTimeout(timeout);}
@@ -33,6 +33,8 @@ async function pollScreen(generation){
   const s=await screenApi(`/api/admin/screen/${id}/status`,{});
   if(generation!==screenGeneration||screenSession!==id)return;
   $('screenStatus').textContent=s.approved?(s.frameVersion===null?'Approved — waiting for a fresh snapshot':`Viewing · latest snapshot ${Math.floor(s.frameAgeMs/1000)}s old · ${Math.ceil(s.remainingMs/1000)}s remaining`):'Waiting for local approval (expires if unanswered).';
+  $('screenControls').hidden=!(s.control&&s.approved&&s.frameVersion!==null);
+  if(s.control&&s.command)$('supportResult').textContent='Last command: '+(s.command.state==='expired'?'Expired / unconfirmed':s.command.state);
   if(!s.approved||s.frameVersion===null){clearFrame();}
   else {
    if(shownFrame!==s.frameVersion){clearFrame();const image=$('screenFrame');shownFrame=s.frameVersion;image.src=`/api/admin/screen/${id}/frame?seq=${s.frameVersion}`;}
@@ -49,13 +51,20 @@ $('screenStartForm').onsubmit=async e=>{
  const generation=screenGeneration,device=screenDevice,password=$('screenPassword').value,mode=$('screenMode').value;
  $('screenPassword').value='';screenStarting=true;$('screenStart').disabled=true;
  try{
-  const s=await screenApi(`/api/admin/devices/${device._id}/screen/start`,{password,mode});
+  const s=await screenApi(`/api/admin/devices/${device._id}/screen/start`,{password,mode,control:$('screenControlRequest').checked});
   if(generation!==screenGeneration||document.hidden||!signedIn){fetch(`/api/admin/screen/${s.id}/stop`,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:'{}',keepalive:true}).catch(()=>{});return;}
   screenSession=s.id;$('screenStartForm').hidden=true;await pollScreen(generation);
  }catch(e){if(generation===screenGeneration){$('screenStatus').textContent='Unable to start: '+e.message;if(e.status===401){$('screenStatus').textContent='Password confirmation failed.';}}}
  finally{if(generation===screenGeneration){screenStarting=false;$('screenStart').disabled=false;}}
 };
-document.addEventListener('visibilitychange',()=>{if(document.hidden)closeScreen();});
+for(const button of document.querySelectorAll('[data-support]'))button.onclick=async()=>{
+ const id=screenSession,generation=screenGeneration,action=button.dataset.support;if(!id||$('screenControls').hidden||document.hidden)return;
+ const buttons=[...document.querySelectorAll('[data-support]')];buttons.forEach(b=>b.disabled=true);
+ try{await screenApi(`/api/admin/screen/${id}/control`,{action,value:action==='brightness'?Number($('supportBrightness').value):null});if(generation===screenGeneration)$('supportResult').textContent='Queued — waiting for tablet acknowledgement';}
+ catch(e){if(generation===screenGeneration)$('supportResult').textContent='Request not confirmed: '+e.message;}
+ finally{buttons.forEach(b=>b.disabled=false);}
+};
+document.addEventListener('visibilitychange' ,()=>{if(document.hidden)closeScreen();});
 window.addEventListener('pagehide',()=>closeScreen());
 const peso=v=>Number.isSafeInteger(v)?new Intl.NumberFormat('en-PH',{style:'currency',currency:'PHP'}).format(v/100):'Unknown';
 const yesNo=v=>v===true?'Yes':v===false?'No':'Unknown';
