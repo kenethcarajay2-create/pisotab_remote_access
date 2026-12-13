@@ -11,3 +11,15 @@ test('display session is view-only and never falls back to window mode',()=>{con
 test('240p display mode enforces lower resolution and five-second rate',()=>{let clock=now;const v=new ScreenViews(()=>clock);const s=v.start('d','o','display240slow',false,'display');assert.equal(v.offer(s).shortEdge,240);assert.equal(v.offer(s).intervalMs,5000);assert(v.approve(s.id,'d'));assert(!v.frame(s.id,'d',jpeg()));assert(v.frame(s.id,'d',jpeg(426,240)));clock+=3000;assert(!v.frame(s.id,'d',jpeg(426,240)));clock+=2000;assert(v.frame(s.id,'d',jpeg(240,426)));});
 test('display local approval expires independently of browser lease',()=>{let clock=now;const v=new ScreenViews(()=>clock);const s=v.start('d','o','display',false,'display');for(let i=0;i<8;i++){clock+=10000;assert(v.viewer(s.id,'o',true));}clock+=10000;assert(!v.approve(s.id,'d'));});
 test('display session expires with viewer and never retains frame after stop',()=>{let clock=now;const v=new ScreenViews(()=>clock);const s=v.start('d','o','display',false,'display');assert(v.approve(s.id,'d'));assert(v.frame(s.id,'d',jpeg()));clock+=12000;assert(!v.get(s.id));assert(!v.frame(s.id,'d',jpeg()));});
+test('pause clears frames, discards in-flight frames, and resumes only in same approved lease',()=>{
+ let clock=now;const v=new ScreenViews(()=>clock);const s=v.start('d','o','display',false,'display');
+ assert(!v.pause(s.id,'o',true));assert(v.approve(s.id,'d',true));assert(v.frame(s.id,'d',jpeg()));
+ const deadline=s.expires,lease=s.lease;assert(!v.pause(s.id,'other',true));assert(!v.pause(s.id,'o','true'));
+ assert(v.pause(s.id,'o',true));assert.equal(s.frame,null);assert(v.public(s).paused);assert(v.frame(s.id,'d',jpeg()));assert.equal(s.frame,null);
+ assert.equal(s.expires,deadline);assert.equal(s.lease,lease);clock+=3000;assert(v.pause(s.id,'o',false));assert(v.frame(s.id,'d',jpeg()));assert(s.frame);clock=now+12000;assert(!v.pause(s.id,'o',false));
+});
+test('pause unsupported for legacy devices and idle windows; cannot revive ended consent',()=>{
+ const v=new ScreenViews(()=>now);const legacy=v.start('d','o','display',false,'display');assert(v.approve(legacy.id,'d'));assert(!v.pause(legacy.id,'o',true));v.stop(legacy.id);
+ const idle=v.start('d','o','low');assert(v.approve(idle.id,'d',true));assert(!v.pause(idle.id,'o',true));v.stop(idle.id);
+ const display=v.start('d','o','display',false,'display');assert(v.approve(display.id,'d',true));assert(v.pause(display.id,'o',true));v.stop(display.id);assert(!v.pause(display.id,'o',false));
+});

@@ -16,11 +16,11 @@ async function grant(d,seconds){if(busy)return;if(pending&&(pending.deviceId!==d
  if(!pending){if(!confirm(`Add ${duration(seconds)} to ${d.label}?`))return;try{setPending({deviceId:d._id,seconds,requestId:crypto.randomUUID()});}catch{msg('Browser storage unavailable; grant not sent.',true);pending=null;return;}}
  busy=true;render(current);try{const x=await api(`/api/admin/devices/${d._id}/grants`,{seconds,requestId:pending.requestId});setPending(null);msg('Grant '+x.status.replaceAll('_',' ')+'. Check history for tablet confirmation.');}catch(e){if([400,409].includes(e.status)){setPending(null);msg('Grant rejected: '+e.message,true);}else{msg('Grant confirmation unavailable. Retry the same grant; do not create a new one.',true);if(e.status===401)showLogin();}}finally{busy=false;if(signedIn)await refresh();}}
 // A viewer is intentionally never restored from localStorage, sessionStorage or a URL.
-let screenKind="window",screenDevice=null,screenSession=null,screenTimer=null,screenGeneration=0,screenStarting=false,shownFrame=null,frameExpiryTimer=null;
+let screenKind="window",screenDevice=null,screenSession=null,screenTimer=null,screenGeneration=0,screenStarting=false,screenPaused=false,screenPauseBusy=false,screenPauseRevision=0,shownFrame=null,frameExpiryTimer=null;
 const screenStateLabel={idle:'Waiting for coin',launcher:'Customer launcher',cinema:'Cinema',maintenance:'Maintenance',restricted:'Protected or unavailable',background:'Outside Piso Tabs / unfocused',unknown:'Unknown'};
 function clearFrame(){clearTimeout(frameExpiryTimer);frameExpiryTimer=null;const image=$('screenFrame');image.hidden=true;image.removeAttribute('src');shownFrame=null;}
 function closeScreen(message=''){
- const old=screenSession;screenGeneration++;screenSession=null;screenDevice=null;screenStarting=false;
+ const old=screenSession;screenGeneration++;screenSession=null;screenDevice=null;screenStarting=false;screenPaused=false;screenPauseBusy=false;$('screenPause').hidden=true;$('screenPause').disabled=false;
  clearTimeout(screenTimer);screenTimer=null;clearFrame();$('screenPassword').value='';$('screenStart').disabled=false;$('screenStartForm').hidden=false;$('screenViewer').hidden=true;$('screenStatus').textContent='';$('screenControls').hidden=true;$('supportResult').textContent='';$('screenControlRequest').checked=false;
  if(old)fetch(`/api/admin/screen/${old}/stop`,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:'{}',keepalive:true,cache:'no-store'}).catch(()=>{});
  if(message)msg(message);
@@ -33,14 +33,18 @@ async function screenApi(path,body){
 }
 async function pollScreen(generation){
  if(generation!==screenGeneration||!screenSession||document.hidden||!signedIn){if(generation===screenGeneration)closeScreen();return;}
- const id=screenSession;
+ const id=screenSession,pauseRevision=screenPauseRevision;
  try{
   const s=await screenApi(`/api/admin/screen/${id}/status`,{});
   if(generation!==screenGeneration||screenSession!==id)return;
-  $('screenStatus').textContent=s.approved?(s.frameVersion===null?'Approved — waiting for a fresh snapshot':`Viewing · latest snapshot ${Math.floor(s.frameAgeMs/1000)}s old · ${Math.ceil(s.remainingMs/1000)}s remaining`):(screenKind==='display'?'Waiting for local approval and Android screen sharing (up to 90 seconds). Return to the customer launcher if playing.':screenDevice?.telemetry?.screen?.unattended===true?'Waiting for idle tablet to authorize (up to 45 seconds).':'Waiting for local approval (expires if unanswered).');
+  if(screenPauseBusy||pauseRevision!==screenPauseRevision){screenTimer=setTimeout(()=>pollScreen(generation),1000);return;}
+  screenPaused=s.paused===true;
+  $('screenPause').hidden=!(screenKind==='display'&&s.approved&&s.pauseSupported===true);
+  $('screenPause').textContent=screenPaused?'Resume viewing':'Pause viewing';
+  $('screenStatus').textContent=screenPaused?`Paused · ${Math.ceil(s.remainingMs/1000)}s remaining in approved session`:s.approved?(s.frameVersion===null?'Approved — waiting for a fresh snapshot':`Viewing · latest snapshot ${Math.floor(s.frameAgeMs/1000)}s old · ${Math.ceil(s.remainingMs/1000)}s remaining`):(screenKind==='display'?'Waiting for local approval and Android screen sharing (up to 90 seconds). Return to the customer launcher if playing.':screenDevice?.telemetry?.screen?.unattended===true?'Waiting for idle tablet to authorize (up to 45 seconds).':'Waiting for local approval (expires if unanswered).');
   $('screenControls').hidden=!(s.control&&s.approved&&s.frameVersion!==null);
   if(s.control&&s.command)$('supportResult').textContent='Last command: '+(s.command.state==='expired'?'Expired / unconfirmed':s.command.state);
-  if(!s.approved||s.frameVersion===null){clearFrame();}
+  if(screenPaused||!s.approved||s.frameVersion===null){clearFrame();}
   else {
    if(shownFrame!==s.frameVersion){clearFrame();const image=$('screenFrame');shownFrame=s.frameVersion;image.src=`/api/admin/screen/${id}/frame?seq=${s.frameVersion}`;}
    clearTimeout(frameExpiryTimer);frameExpiryTimer=setTimeout(clearFrame,Math.max(0,6000-s.frameAgeMs));
@@ -48,9 +52,16 @@ async function pollScreen(generation){
   screenTimer=setTimeout(()=>pollScreen(generation),s.intervalMs===1000?1000:2000);
  }catch(e){if(generation===screenGeneration){closeScreen('Screen viewing ended or connection lost. Start a new request to view again.');if(e.status===401)showLogin();}}
 }
-$('screenFrame').onload=()=>{if(screenSession&&shownFrame!==null&&!document.hidden)$('screenFrame').hidden=false;};
+$('screenFrame').onload=()=>{if(screenSession&&!screenPaused&&!screenPauseBusy&&shownFrame!==null&&!document.hidden)$('screenFrame').hidden=false;};
 $('screenFrame').onerror=()=>{clearFrame();};
 $('screenStop').onclick=()=>closeScreen('Screen viewer stopped.');
+$('screenPause').onclick=async()=>{
+ const id=screenSession,generation=screenGeneration;if(!id||screenKind!=='display'||screenPauseBusy||document.hidden||$('screenPause').hidden)return;
+ screenPauseBusy=true;screenPauseRevision++;$('screenPause').disabled=true;clearFrame();
+ try{const s=await screenApi(`/api/admin/screen/${id}/pause`,{paused:!screenPaused});if(generation!==screenGeneration)return;screenPaused=s.paused===true;$('screenPause').textContent=screenPaused?'Resume viewing':'Pause viewing';$('screenStatus').textContent=screenPaused?'Viewing paused. Keep this portal open to resume within the same approved session.':'Resuming — waiting for a fresh snapshot.';}
+ catch(e){if(generation===screenGeneration)closeScreen('Pause or resume not confirmed. Sharing ended for safety.');}
+ finally{if(generation===screenGeneration){screenPauseBusy=false;$('screenPause').disabled=false;}}
+};
 $('screenStartForm').onsubmit=async e=>{
  e.preventDefault();if(screenStarting||screenSession||!screenDevice||document.hidden)return;
  const generation=screenGeneration,device=screenDevice,password=$('screenPassword').value,mode=$('screenMode').value;

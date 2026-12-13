@@ -117,6 +117,11 @@ app.post('/api/admin/screen/:id/status',origin,wrap(async(req,res)=>{
  if(!sessionEligible(d,s)||(s.control&&!controlEligible(d))){screenViews.stop(s.id);return err(res,409,'SCREEN_NOT_AVAILABLE');}
  const renewed=screenViews.viewer(s.id,sha(cookie(req)),true);if(!renewed)return err(res,404,'SCREEN_ENDED');res.json(screenViews.public(renewed));
 }));
+app.post('/api/admin/screen/:id/pause',origin,wrap(async(req,res)=>{
+ const owner=sha(cookie(req)),s=screenViews.viewer(req.params.id,owner);if(!s?.pauseSupported||s.kind!=='display')return err(res,404,'PAUSE_NOT_AVAILABLE');
+ const d=await devices.findOne({_id:s.device});if(!sessionEligible(d,s)){screenViews.stop(s.id);return err(res,409,'SCREEN_NOT_AVAILABLE');}
+ const updated=screenViews.pause(s.id,owner,req.body?.paused);if(!updated)return err(res,409,'PAUSE_REJECTED');res.json(screenViews.public(updated));
+}));
 app.post('/api/admin/screen/:id/control',origin,wrap(async(req,res)=>{
  const s=screenViews.viewer(req.params.id,sha(cookie(req)));if(!s?.control)return err(res,404,'CONTROL_NOT_AVAILABLE');
  const d=await devices.findOne({_id:s.device});if(!controlEligible(d)){screenViews.stop(s.id);return err(res,409,'CONTROL_NOT_AVAILABLE');}
@@ -171,7 +176,11 @@ app.post('/api/device/poll',deviceAuth,wrap(async(req,res)=>{
 }));
 app.post('/api/device/screen/:id/approve',deviceAuth,(req,res)=>{
  const s=screenViews.device(req.params.id,req.device._id);
- if(!s||!sessionEligible(req.device,s)||(s.control&&!controlEligible(req.device))||!screenViews.approve(req.params.id,req.device._id))return err(res,409,'SCREEN_NOT_AVAILABLE');res.json({ok:true});
+ if(!s||!sessionEligible(req.device,s)||(s.control&&!controlEligible(req.device))||!screenViews.approve(req.params.id,req.device._id,req.body?.pauseSupported===true))return err(res,409,'SCREEN_NOT_AVAILABLE');res.json({ok:true,pauseSupported:s.pauseSupported});
+});
+app.post('/api/device/screen/:id/display-status',deviceAuth,(req,res)=>{
+ const s=screenViews.device(req.params.id,req.device._id);
+ if(!s?.approved||!s.pauseSupported||s.kind!=='display'||!sessionEligible(req.device,s))return err(res,409,'SCREEN_NOT_AVAILABLE');res.json({paused:s.paused});
 });
 app.post('/api/device/screen/:id/frame',deviceAuth,express.raw({type:'image/jpeg',limit:MAX_FRAME_BYTES,inflate:false}),(req,res)=>{
  const s=screenViews.device(req.params.id,req.device._id);
