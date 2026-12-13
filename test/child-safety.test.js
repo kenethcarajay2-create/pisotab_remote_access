@@ -1,0 +1,13 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {supervisionStatus,telemetry} from '../management.js';
+import {transitions} from '../administration.js';
+import {supervisionText} from '../public/device-activity.js';
+const approved={enabled:true,usageAccess:true,kind:'approved',title:'Game A',category:'Games',seconds:120,alerts:true,recent:[{title:'Game A',category:'Games'}]};
+const now=Date.now();
+const device={online:true,remainingSeconds:20,telemetryAt:new Date(now),telemetry:{supervision:approved}};
+test('approved activity is a bounded estimate, drops unrecognized fields',()=>{const s=supervisionStatus({...approved,privateText:'secret',recent:Array(10).fill({title:'Game A',category:'Games',url:'secret'})});assert.equal(s.recent.length,5);assert.equal(s.privateText,undefined);assert.equal(s.recent[0].url,undefined);assert.match(supervisionText(device,now).detail,/estimated foreground: 2m 0s/);assert.equal(supervisionStatus({...approved,seconds:-1}).seconds,null);});
+test('opt-out, missing usage access and inactive states drop all names',()=>{for(const raw of [{...approved,enabled:false},{...approved,usageAccess:false},{...approved,kind:'inactive'}]){const s=supervisionStatus(raw);assert.equal(s.title,null);assert.deepEqual(s.recent,[]);assert.equal(s.alerts,false);}});
+test('unapproved application identity never included in status',()=>{const s=supervisionStatus({...approved,kind:'unapproved',title:'private',package:'secret'});assert.equal(s.title,null);assert.equal(s.category,null);assert.equal(s.seconds,null);assert.equal(s.package,undefined);});
+test('generic alert requires explicit opt-in and transition, bucket deduplication',()=>{const t={supervision:supervisionStatus({...approved,kind:'unapproved'})},d={telemetry:{supervision:approved}};const a=transitions(d,t,new Date(now)).find(x=>x.kind==='possible_unapproved_app');assert.ok(a);assert.equal(a.epoch,Math.floor(now/600000)*600000);assert.ok(!a.detail.includes('Game A'));assert.equal(transitions({telemetry:t},t,new Date(now)).length,0);assert.equal(transitions(d,{supervision:{...t.supervision,alerts:false}},new Date(now)).length,0);});
+test('stale and inactive reports hide recent titles; older clients still supported',()=>{assert.deepEqual(supervisionText(device,now+35000).recent,[]);assert.deepEqual(supervisionText({...device,remainingSeconds:0},now).recent,[]);assert.equal(telemetry({schema:1}).supervision,null);});

@@ -6,7 +6,7 @@ import {MongoClient} from 'mongodb';
 import {randomUUID,randomBytes} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import {sha,same,uuid,validSeconds,validToken,validPairCode,COMMAND_TTL_MS,PAIR_TTL_MS,signSession,verifySession,commandState} from './policy.js';
-import {ScreenViews,MAX_FRAME_BYTES,screenEligible} from './screen-view.js';
+import {ScreenViews,MAX_FRAME_BYTES,screenEligible,sessionEligible} from './screen-view.js';
 import {telemetry,canSilence,alarmEmail,ALARM_TTL_MS,ALARM_RESULTS} from './management.js';
 const {MONGODB_URI,MONGODB_DB='piso_tabs_remote_access',APP_ORIGIN,ADMIN_PASSWORD,SESSION_SECRET}=process.env;
 if(!MONGODB_URI || !APP_ORIGIN || new URL(APP_ORIGIN).origin !== APP_ORIGIN || !APP_ORIGIN.startsWith('https://') || !ADMIN_PASSWORD || ADMIN_PASSWORD.length<20 || !SESSION_SECRET || SESSION_SECRET.length<32) throw Error('Configure MongoDB, exact HTTPS APP_ORIGIN, ADMIN_PASSWORD (20+ chars), SESSION_SECRET (32+ chars)');
@@ -105,16 +105,16 @@ app.post('/api/admin/devices/:id/silence-theft',origin,loginLimit,wrap(async(req
 // Screen sessions are scoped to the exact signed browser session and paired tablet.
 const controlEligible=d=>screenEligible(d)&&d.telemetry?.screen?.controlEnabled===true&&d.telemetry.screen.state==='idle'&&d.remainingSeconds===0&&d.telemetry?.alarms?.theftActive===false;
 app.post('/api/admin/devices/:id/screen/start',origin,loginLimit,wrap(async(req,res)=>{
- const {password,mode,control=false}=req.body||{};if(typeof password!=='string'||password.length>1024||!same(password,ADMIN_PASSWORD))return err(res,401,'INVALID_LOGIN');
- if(!uuid(req.params.id)||!['light','low','balanced'].includes(mode))return err(res,400,'INVALID_SCREEN_REQUEST');
- const d=await devices.findOne({_id:req.params.id});if(!screenEligible(d))return err(res,409,'SCREEN_NOT_AVAILABLE');
- if(typeof control!=='boolean'||(control&&!controlEligible(d)))return err(res,409,'CONTROL_NOT_AVAILABLE');
- const s=screenViews.start(d._id,sha(cookie(req)),mode,control);if(!s)return err(res,409,'SCREEN_BUSY');res.status(201).json(screenViews.public(s));
+ const {password,mode,control=false,kind='window'}=req.body||{};if(typeof password!=='string'||password.length>1024||!same(password,ADMIN_PASSWORD))return err(res,401,'INVALID_LOGIN');
+ if(!uuid(req.params.id)||!['window','display'].includes(kind)||!(kind==='display'?['light','display','display240','display240slow']:['light','low','balanced']).includes(mode))return err(res,400,'INVALID_SCREEN_REQUEST');
+ const d=await devices.findOne({_id:req.params.id});if(!sessionEligible(d,{kind}))return err(res,409,'SCREEN_NOT_AVAILABLE');
+ if(typeof control!=='boolean'||(control&&(kind==='display'||!controlEligible(d))))return err(res,409,'CONTROL_NOT_AVAILABLE');
+ const s=screenViews.start(d._id,sha(cookie(req)),mode,control,kind);if(!s)return err(res,409,'SCREEN_BUSY');res.status(201).json(screenViews.public(s));
 }));
 app.post('/api/admin/screen/:id/status',origin,wrap(async(req,res)=>{
  const s=screenViews.viewer(req.params.id,sha(cookie(req)));if(!s)return err(res,404,'SCREEN_ENDED');
  const d=await devices.findOne({_id:s.device},{projection:{disabled:1,pairedAt:1,licensed:1,telemetryAt:1,telemetry:1,remainingSeconds:1}});
- if(!screenEligible(d)||(s.control&&!controlEligible(d))){screenViews.stop(s.id);return err(res,409,'SCREEN_NOT_AVAILABLE');}
+ if(!sessionEligible(d,s)||(s.control&&!controlEligible(d))){screenViews.stop(s.id);return err(res,409,'SCREEN_NOT_AVAILABLE');}
  const renewed=screenViews.viewer(s.id,sha(cookie(req)),true);if(!renewed)return err(res,404,'SCREEN_ENDED');res.json(screenViews.public(renewed));
 }));
 app.post('/api/admin/screen/:id/control',origin,wrap(async(req,res)=>{
@@ -143,6 +143,9 @@ const deviceAuth=wrap(async(req,res,next)=>{const t=req.get('authorization')?.ma
 app.post('/api/device/poll',deviceAuth,wrap(async(req,res)=>{
   const {licensed,remainingSeconds}=req.body||{};if(typeof licensed!=='boolean'||!Number.isInteger(remainingSeconds)||remainingSeconds<0||remainingSeconds>604800)return err(res,400,'INVALID_STATUS');
   const now=new Date(), t=telemetry(req.body?.telemetry);
+  if(t?.supervision&&(!licensed||remainingSeconds===0||t.lockTaskState!==1||t.alarms?.theftActive!==false||t.scheduleClosed!==false||t.administration?.locallyBusy!==false)){
+    t.supervision={enabled:t.supervision.enabled,usageAccess:t.supervision.usageAccess,kind:t.supervision.enabled?'inactive':'disabled',title:null,category:null,seconds:null,alerts:false,recent:[]};
+  }
   await devices.updateOne({_id:req.device._id},{$set:{lastSeenAt:now,licensed,remainingSeconds,...(t?{telemetry:t,telemetryAt:now}:{})}});
   if(t){
     const incident=alarmEmail(req.device,t,now,emailConfig);
@@ -150,8 +153,8 @@ app.post('/api/device/poll',deviceAuth,wrap(async(req,res)=>{
   }
   for(const change of transitions(req.device,t,now))try{const event=notification(req.device,change.kind,change.epoch,now,emailConfig,change.detail);await alerts.updateOne({_id:event._id},{$setOnInsert:event},{upsert:true,writeConcern:{w:'majority'}});}catch(e){if(e.code!==11000)console.error('Alert event persistence:',e.name);}
   // Legacy clients do not send an incident ID and never receive an alarm command.
-  if(!screenEligible({...req.device,licensed,remainingSeconds,telemetry:t,telemetryAt:now}))screenViews.stopDevice(req.device._id);
   let screenOffer=screenViews.forDevice(req.device._id);
+  if(screenOffer&&!sessionEligible({...req.device,licensed,remainingSeconds,telemetry:t,telemetryAt:now},screenOffer)){screenViews.stop(screenOffer.id);screenOffer=null;}
   if(screenOffer?.control&&!controlEligible({...req.device,licensed,remainingSeconds,telemetry:t,telemetryAt:now})){screenViews.stop(screenOffer.id);screenOffer=null;}
   const a=t?.alarms; let control=null;
   if(a?.remoteSilenceAllowed&&a.theftActive&&a.incidentId){
@@ -167,11 +170,12 @@ app.post('/api/device/poll',deviceAuth,wrap(async(req,res)=>{
   res.json({telemetryAccepted:!!t,adminCommand:deviceOffer(adminCommand),remoteManagementTelemetryVersion:1,screenViewerVersion:1,screenOffer:screenOffer?screenViews.offer(screenOffer):null,alarmCommand:control?{id:control._id,type:control.type,incidentId:control.incidentId,expiresAtMs:control.expiresAt.getTime()}:null,serverTimeMs:Date.now(),command:cmd?{id:cmd._id,seconds:cmd.seconds,expiresAtMs:cmd.expiresAt.getTime()}:null});
 }));
 app.post('/api/device/screen/:id/approve',deviceAuth,(req,res)=>{
- if(!screenEligible(req.device)||(screenViews.device(req.params.id,req.device._id)?.control&&!controlEligible(req.device))||!screenViews.approve(req.params.id,req.device._id))return err(res,409,'SCREEN_NOT_AVAILABLE');res.json({ok:true});
+ const s=screenViews.device(req.params.id,req.device._id);
+ if(!s||!sessionEligible(req.device,s)||(s.control&&!controlEligible(req.device))||!screenViews.approve(req.params.id,req.device._id))return err(res,409,'SCREEN_NOT_AVAILABLE');res.json({ok:true});
 });
 app.post('/api/device/screen/:id/frame',deviceAuth,express.raw({type:'image/jpeg',limit:MAX_FRAME_BYTES,inflate:false}),(req,res)=>{
  const s=screenViews.device(req.params.id,req.device._id);
- if(!screenEligible(req.device)||(s?.control&&!controlEligible(req.device))||!screenViews.frame(req.params.id,req.device._id,req.body))return err(res,409,'SCREEN_FRAME_REJECTED');res.json({ok:true,command:screenViews.take(req.params.id,req.device._id)});
+ if(!s||!sessionEligible(req.device,s)||(s.control&&!controlEligible(req.device))||!screenViews.frame(req.params.id,req.device._id,req.body))return err(res,409,'SCREEN_FRAME_REJECTED');res.json({ok:true,command:screenViews.take(req.params.id,req.device._id)});
 });
 app.post('/api/device/screen/:id/control-ack',deviceAuth,(req,res)=>{
  if(!screenViews.ack(req.params.id,req.device._id,req.body?.id,req.body?.result))return err(res,409,'CONTROL_ACK_REJECTED');res.json({ok:true});

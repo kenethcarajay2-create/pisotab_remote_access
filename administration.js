@@ -38,6 +38,8 @@ export function transitions(d,t,now){
  if(pref.lowBattery&&t.batteryPercent!==null&&t.batteryPercent<15&&(old?.batteryPercent==null||old.batteryPercent>=15))add('low_battery',`Battery below 15%: ${t.batteryPercent}%.`);
  if(pref.charger&&t.alarms?.chargerActive===true&&old?.alarms?.chargerActive!==true)add('charger_alarm','Tablet charger alarm is active.');
  if(pref.restart&&Number.isSafeInteger(t.uptimeMs)&&Number.isSafeInteger(old?.uptimeMs)&&t.uptimeMs+10000<old.uptimeMs)add('restart','Tablet uptime decreased; possible restart.');
+ // One generic incident per ten-minute bucket; never persist the unapproved app identity.
+ if(t.supervision?.enabled===true&&t.supervision?.usageAccess===true&&t.supervision?.alerts===true&&t.supervision?.kind==='unapproved'&&old?.supervision?.kind!=='unapproved')out.push({kind:'possible_unapproved_app',detail:'Possible unapproved application observed during paid kiosk use. Review approved-app restrictions.',epoch:Math.floor(now.getTime()/600000)*600000});
  const limit=pref.cashThresholdCentavos;if(limit&&t.cash?.complete&&t.cash.boxCentavos>=limit&&(!old?.cash?.complete||old.cash.boxCentavos<limit))add('cash_threshold',`Reported cash box reached ₱${(limit/100).toFixed(2)}.`);
  return out;
 }

@@ -1,0 +1,12 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {activityStatus,telemetry} from '../management.js';
+import {screenBlock,activityText} from '../public/device-activity.js';
+import {screenEligible} from '../screen-view.js';
+const now=Date.now();
+const device=(state='idle',remainingSeconds=0)=>({online:true,pairedAt:new Date(now),disabled:false,licensed:true,remainingSeconds,telemetryAt:new Date(now),telemetry:{screen:{enabled:true,state,unattended:true},alarms:{theftActive:false},activity:{enabled:true,kind:'last_launch',title:'Minecraft'}}});
+test('unattended blocked reason matches server eligibility for all screens and credit states',()=>{for(const state of ['idle','launcher','cinema','maintenance','background','restricted','unknown'])for(const remaining of [0,1,60]){const d=device(state,remaining);assert.equal(!screenBlock(d,now),screenEligible(d,now));}});
+test('stale, disabled, missing opt-in and theft states explain block',()=>{const d=device();assert.match(screenBlock(d,now+35000),/stale/);d.telemetry.alarms.theftActive=true;assert.match(screenBlock(d,now),/Theft/);d.telemetry.screen.enabled=false;assert.match(screenBlock(d,now),/Enable/);});
+test('activity report strips unapproved fields and names when disabled or inappropriate',()=>{assert.deepEqual(activityStatus({enabled:false,kind:'last_launch',title:'secret',password:'secret'}),{enabled:false,kind:'disabled',title:null});assert.equal(activityStatus({enabled:true,kind:'unknown',title:'secret'}).title,null);assert.equal(activityStatus({enabled:true,kind:'cinema_selected',title:'x'.repeat(161)}).title,null);assert.deepEqual(activityStatus({enabled:true,kind:'last_launch',title:'App\nName',url:'private'}),{enabled:true,kind:'last_launch',title:'AppName'});assert.equal(telemetry({schema:1}).activity,null);});
+test('activity is labeled last launch, never presented as verified foreground or playing',()=>{const d=device('background',30);assert.match(activityText(d,now)[1],/not verified/);d.telemetry.activity={enabled:true,kind:'cinema_selected',title:'Movie'};assert.match(activityText(d,now)[1],/buffering or paused/);});
+test('stale activity is not displayed and opt-out hides titles',()=>{const d=device();assert.equal(activityText(d,now+35000)[0],'Unavailable');d.telemetry.activity.enabled=false;assert.equal(activityText(d,now)[0],'Disabled');});

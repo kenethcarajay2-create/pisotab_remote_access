@@ -7,10 +7,30 @@ const str=(v,max)=>typeof v==='string'&&v.length<=max?v:null;
 export const ALARM_TTL_MS=60_000;
 export const ALARM_RESULTS=['applied','expired','disabled','incident_changed','already_silenced','storage_error'];
 // Explicit allowlist, never persist arbitrary client data or credentials.
+export function activityStatus(raw){
+ if(!raw||typeof raw.enabled!=='boolean')return null;
+ if(!raw.enabled)return {enabled:false,kind:'disabled',title:null};
+ const kind=['inactive','launcher','cinema_browse','cinema_selected','last_launch','unavailable'].includes(raw.kind)?raw.kind:'unavailable';
+ const title=['cinema_selected','last_launch'].includes(kind)&&typeof raw.title==='string'&&raw.title.length<=160?raw.title.replace(/[\x00-\x1f\x7f]/g,'').trim()||null:null;
+ return {enabled:true,kind,title};
+}
+export function supervisionStatus(raw){
+ if(!raw||typeof raw.enabled!=='boolean')return null;
+ const blank=(kind,access=false)=>({enabled:raw.enabled,usageAccess:access,kind,title:null,category:null,seconds:null,alerts:false,recent:[]});
+ if(!raw.enabled)return blank('disabled');
+ if(raw.usageAccess!==true)return blank('permission_required');
+ const kind=['approved','unapproved','unknown','inactive','kiosk'].includes(raw.kind)?raw.kind:'unknown';
+ if(kind==='inactive')return blank(kind,true);
+ const name=v=>typeof v==='string'&&v.length<=160?v.replace(/[\x00-\x1f\x7f]/g,'').trim()||null:null;
+ const category=v=>['Games','Educational','Social','Entertainment','Tools','Applications'].includes(v)?v:'Applications';
+ const title=kind==='approved'?name(raw.title):null;
+ const recent=Array.isArray(raw.recent)?raw.recent.slice(0,5).map(v=>({title:name(v?.title),category:category(v?.category)})).filter(v=>v.title):[];
+ return {enabled:true,usageAccess:true,kind:kind==='approved'&&!title?'unknown':kind,title,category:title?category(raw.category):null,seconds:title?num(raw.seconds,604800):null,alerts:raw.alerts===true,recent};
+}
 export function telemetry(raw){
  if(!raw||raw.schema!==1)return null;
  const a=raw.alarms||{},c=raw.controller||{},cash=raw.cash||{};
- const result={schema:1,sectionErrors:Array.isArray(raw.sectionErrors)?raw.sectionErrors.filter(x=>["schedule","controller","alarms","cash","screen","administration"].includes(x)).slice(0,6):[],administration:adminStatus(raw.administration),screen:screenStatus(raw.screen),uptimeMs:num(raw.uptimeMs,Number.MAX_SAFE_INTEGER),appVersion:str(raw.appVersion,80),batteryPercent:num(raw.batteryPercent,100),externalPower:bool(raw.externalPower),availableStorageBytes:num(raw.availableStorageBytes,Number.MAX_SAFE_INTEGER),lockTaskState:num(raw.lockTaskState,2),scheduleClosed:bool(raw.scheduleClosed),controller:{transport:['bluetooth','wifi','none'].includes(c.transport)?c.transport:null,settingsConfirmed:bool(c.settingsConfirmed)},alarms:{theftActive:bool(a.theftActive),bluetoothLatched:bool(a.bluetoothLatched),wifiLatched:bool(a.wifiLatched),geofenceLatched:bool(a.geofenceLatched),chargerActive:bool(a.chargerActive),chargerEnabled:bool(a.chargerEnabled),chargerState:str(a.chargerState,40),incidentId:a.theftActive===true&&uuid(a.incidentId)?a.incidentId:null,remoteSilenceAllowed:a.remoteSilenceAllowed===true,silencedRemainingMs:num(a.silencedRemainingMs,300000)},cash:{complete:cash.complete===true,sampleAgeMs:num(cash.sampleAgeMs,3600000)}};
+ const result={schema:1,sectionErrors:Array.isArray(raw.sectionErrors)?raw.sectionErrors.filter(x=>["schedule","controller","alarms","cash","screen","administration","activity","supervision"].includes(x)).slice(0,8):[],activity:activityStatus(raw.activity),supervision:supervisionStatus(raw.supervision),administration:adminStatus(raw.administration),screen:screenStatus(raw.screen),uptimeMs:num(raw.uptimeMs,Number.MAX_SAFE_INTEGER),appVersion:str(raw.appVersion,80),batteryPercent:num(raw.batteryPercent,100),externalPower:bool(raw.externalPower),availableStorageBytes:num(raw.availableStorageBytes,Number.MAX_SAFE_INTEGER),lockTaskState:num(raw.lockTaskState,2),scheduleClosed:bool(raw.scheduleClosed),controller:{transport:['bluetooth','wifi','none'].includes(c.transport)?c.transport:null,settingsConfirmed:bool(c.settingsConfirmed)},alarms:{theftActive:bool(a.theftActive),bluetoothLatched:bool(a.bluetoothLatched),wifiLatched:bool(a.wifiLatched),geofenceLatched:bool(a.geofenceLatched),chargerActive:bool(a.chargerActive),chargerEnabled:bool(a.chargerEnabled),chargerState:str(a.chargerState,40),incidentId:a.theftActive===true&&uuid(a.incidentId)?a.incidentId:null,remoteSilenceAllowed:a.remoteSilenceAllowed===true,silencedRemainingMs:num(a.silencedRemainingMs,300000)},cash:{complete:cash.complete===true,sampleAgeMs:num(cash.sampleAgeMs,3600000)}};
  for(const key of ['boxCentavos','todayCentavos','weekCentavos','monthCentavos','allTimeCentavos','collectedCentavos'])result.cash[key]=num(cash[key],Number.MAX_SAFE_INTEGER);
  if(Object.entries(result.cash).some(([k,v])=>k.endsWith('Centavos')&&v===null))result.cash.complete=false;
  return result;
