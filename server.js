@@ -6,7 +6,7 @@ import {MongoClient} from 'mongodb';
 import {randomUUID,randomBytes} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import {sha,same,uuid,validSeconds,validToken,validPairCode,COMMAND_TTL_MS,PAIR_TTL_MS,signSession,verifySession,commandState} from './policy.js';
-import {ScreenViews,MAX_FRAME_BYTES,safeScreen} from './screen-view.js';
+import {ScreenViews,MAX_FRAME_BYTES,screenEligible} from './screen-view.js';
 import {telemetry,canSilence,alarmEmail,ALARM_TTL_MS,ALARM_RESULTS} from './management.js';
 const {MONGODB_URI,MONGODB_DB='piso_tabs_remote_access',APP_ORIGIN,ADMIN_PASSWORD,SESSION_SECRET}=process.env;
 if(!MONGODB_URI || !APP_ORIGIN || new URL(APP_ORIGIN).origin !== APP_ORIGIN || !APP_ORIGIN.startsWith('https://') || !ADMIN_PASSWORD || ADMIN_PASSWORD.length<20 || !SESSION_SECRET || SESSION_SECRET.length<32) throw Error('Configure MongoDB, exact HTTPS APP_ORIGIN, ADMIN_PASSWORD (20+ chars), SESSION_SECRET (32+ chars)');
@@ -103,7 +103,6 @@ app.post('/api/admin/devices/:id/silence-theft',origin,loginLimit,wrap(async(req
  res.status(201).json({id:requestId,status:'queued'});
 }));
 // Screen sessions are scoped to the exact signed browser session and paired tablet.
-const screenEligible=d=>d?.disabled===false&&!!d.pairedAt&&d.licensed===true&&d.telemetryAt instanceof Date&&Date.now()-d.telemetryAt.getTime()>=0&&Date.now()-d.telemetryAt.getTime()<35000&&d.telemetry?.screen?.enabled===true&&safeScreen(d.telemetry.screen.state);
 const controlEligible=d=>screenEligible(d)&&d.telemetry?.screen?.controlEnabled===true&&d.telemetry.screen.state==='idle'&&d.remainingSeconds===0&&d.telemetry?.alarms?.theftActive===false;
 app.post('/api/admin/devices/:id/screen/start',origin,loginLimit,wrap(async(req,res)=>{
  const {password,mode,control=false}=req.body||{};if(typeof password!=='string'||password.length>1024||!same(password,ADMIN_PASSWORD))return err(res,401,'INVALID_LOGIN');
@@ -151,7 +150,7 @@ app.post('/api/device/poll',deviceAuth,wrap(async(req,res)=>{
   }
   for(const change of transitions(req.device,t,now))try{const event=notification(req.device,change.kind,change.epoch,now,emailConfig,change.detail);await alerts.updateOne({_id:event._id},{$setOnInsert:event},{upsert:true,writeConcern:{w:'majority'}});}catch(e){if(e.code!==11000)console.error('Alert event persistence:',e.name);}
   // Legacy clients do not send an incident ID and never receive an alarm command.
-  if(!licensed||t?.screen?.enabled!==true||!safeScreen(t.screen.state))screenViews.stopDevice(req.device._id);
+  if(!screenEligible({...req.device,licensed,remainingSeconds,telemetry:t,telemetryAt:now}))screenViews.stopDevice(req.device._id);
   let screenOffer=screenViews.forDevice(req.device._id);
   if(screenOffer?.control&&!controlEligible({...req.device,licensed,remainingSeconds,telemetry:t,telemetryAt:now})){screenViews.stop(screenOffer.id);screenOffer=null;}
   const a=t?.alarms; let control=null;

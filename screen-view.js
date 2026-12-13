@@ -2,7 +2,13 @@ import {randomUUID} from 'node:crypto';
 export const MAX_FRAME_BYTES=96*1024;
 export const SCREEN_STATES=['idle','launcher','cinema','maintenance','restricted','background','unknown'];
 export const safeScreen = state => state==='idle'||state==='launcher';
-export const screenStatus = raw => ({enabled:raw?.enabled===true,state:SCREEN_STATES.includes(raw?.state)?raw.state:'unknown',controlEnabled:raw?.controlEnabled===true});
+export const screenStatus = raw => ({enabled:raw?.enabled===true,state:SCREEN_STATES.includes(raw?.state)?raw.state:'unknown',controlEnabled:raw?.controlEnabled===true,unattended:raw?.unattended===true});
+export function screenEligible(d,now=Date.now()) {
+ const age=d?.telemetryAt instanceof Date?now-d.telemetryAt.getTime():Infinity;
+ const screen=d?.telemetry?.screen;
+ return d?.disabled===false&&!!d.pairedAt&&d.licensed===true&&age>=0&&age<35000&&screen?.enabled===true&&safeScreen(screen.state)&&
+ (screen.unattended!==true||(screen.state==='idle'&&d.remainingSeconds===0&&d.telemetry?.alarms?.theftActive===false));
+}
 export function validControl(action,value){return (['home','diagnostics','display'].includes(action)&&value===null)||(action==='brightness'&&Number.isInteger(value)&&value>=20&&value<=100);}
 const MODES={light:5000,low:2000,balanced:1000};
 // Bound decoded dimensions too, not just transfer size. Only baseline/progressive JPEG.
